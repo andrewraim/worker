@@ -1,5 +1,5 @@
 {
-  description = "Worker script to automate repetitive computational studies";
+  description = "Nix flake for worker script";
 
   inputs = {
      nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -11,11 +11,15 @@
       pkgs = nixpkgs.legacyPackages.${system};
     in
     {
+      devShells.${system} = pkgs.mkShell {
+        packages = with pkgs; [ util-linux ];
+      };
+
       packages.${system} = {
         worker = pkgs.st.overrideAttrs (oldAttrs: {
           pname = "worker";
           version = "0.2.1";
-          src = self;
+          src = ./src/worker;
         });
 
         default = self.packages.${system}.worker;
@@ -27,3 +31,4 @@
       };
     };
 }
+
