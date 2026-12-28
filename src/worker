@@ -221,7 +221,7 @@ while $repeat; do
 
 		prev_nullglob=$(shopt -p nullglob)
 		shopt -s nullglob
-		files=( $pattern )
+		mapfile -d '' -t files < <(printf '%s\0' $pattern)
 		eval "$prev_nullglob"
 
 		logger "Pattern $((i+1)) [" "$pattern" "] matched ${#files[@]} files"
