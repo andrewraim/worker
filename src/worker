@@ -12,13 +12,14 @@
 
 
 PROGNAME=$(basename "$0")
-VERSION="0.2.2"
+VERSION="0.3.0"
 
 # Function to log a message with a timestamp
 logger() {
 	ts=$(date +'%Y-%m-%d %H:%M:%S')
-	echo "$ts -" $(printf "%s " "$@")
-	# printf "%s" "$ts" "$@" 
+	echo -n "$ts - "
+	printf "%s " "$@"
+	echo ""
 }
 
 # Function to print the usage
@@ -110,7 +111,79 @@ if [ -z "${cmd+x}" ]; then
 	exit 1
 fi
 
-# ----- Prepare to run -----
+process_job()
+{
+	f="$1"
+	cmd="$2"
+
+	# Workers coordinate through the existence of this lockfile
+	lockfile="${f}/${label}.lock"
+
+	# Check if the lockfile exists. If so, we can ignore this folder
+	if [ -f "$lockfile" ]; then
+		logger "Lockfile in $f exists, skipping"
+		return 0
+	fi
+
+	# If we find at least one subdir without a lock, there might
+	# be more work to do. Set repeat to true
+	repeat=true
+
+	# There is no lockfile, so see if we can acquire it ourselves.
+	# In the Bash version of worker, we will hold the lock while we
+	# execute the job. This seems more appropriate with the flock
+	# mechanism, where creation of the lockfile may not have been
+	# created with exclusiveness.
+
+	exec 100>"$lockfile"
+	flock --exclusive --nonblock 100 || {
+		logger "Could not lock: $lockfile"
+		exit 1
+	}
+
+	echo "Reserved by worker: $worker_id" > "$lockfile"
+	logger "Lockfile in $f acquired"
+
+	# Change to the directory of the job
+	cd "${f}"
+
+	# Run the job. Make sure to save stdout and stderr steams
+	"$cmd" 1>"${label}".out 2>"${label}".err
+
+	# Increment the number of jobs we have processed
+	((processed_jobs++))
+
+	# Change back to the home path
+	cd "$cwd"
+
+	# Release the lock
+	flock --unlock --nonblock 100 || {
+		logger "Could not release lock: $lockfile"
+		exit 1
+	}
+}
+
+check_limits()
+{
+	now_time=$(date +"%s.%N")
+	elapsed_hours=$(echo "scale=4; ($now_time - $start_time) / 60^2" | bc -l)
+
+	logger "Processed $processed_jobs jobs and worked for" \
+		"$elapsed_hours total hours so far"
+
+	if [ $processed_jobs -ge "$max_jobs" ]; then
+		logger "Reached limit of $max_jobs jobs"
+		exit 0
+	fi
+
+	if (( $(echo "$elapsed_hours >= $max_hours" | bc -l) )); then
+		logger "Reached limit of $max_hours hours"
+		exit 0
+	fi
+}
+
+# ----- Begin -----
+
 # Take now to be the starting time
 start_time=$(date +"%s.%N")
 elapsed_hours=0
@@ -128,16 +201,22 @@ logger "Working directory: $cwd"
 processed_jobs=0
 repeat=true
 
-# ----- Finally, start the main loop -----
+# ----- The main loop -----
+
+# We will stop looping only if we make a full pass without finding any new
+# work. This allows the user to add, remove, or rerun jobs without having to
+# restart a running worker.
+
+if [[ "$cmd" == *"{}"* ]]; then
+	logger "Command contains placeholder '{}'." \
+		"Each instance will be replaced with matching folder name"
+fi
+
 while $repeat; do
-	# We will stop looping only if we make a full pass without finding any new
-	# work. This allows the user to add, remove, or rerun jobs without having to
-	# restart a running worker.
 	repeat=false
 	logger "Searching $L patterns for available work"
 
-	for (( i=0; i < "${L}"; i++ ))
-	do
+	for (( i=0; i < "${L}"; i++ )); do
 		pattern="${patterns[$i]}"
 
 		prev_nullglob=$(shopt -p nullglob)
@@ -145,7 +224,7 @@ while $repeat; do
 		files=( $pattern )
 		eval "$prev_nullglob"
 
-		logger "Pattern[$i] = $pattern matched ${#files[@]} files"
+		logger "Pattern $((i+1)) [" "$pattern" "] matched ${#files[@]} files"
 
 		for f in "${files[@]}"; do
 			# Ignore entries that are not directories
@@ -154,65 +233,14 @@ while $repeat; do
 				continue
 			fi
 
-			# Workers coordinate through the existence of this lockfile
-			lockfile="${f}/${label}.lock"
-
-			# Check if the lockfile exists. If so, we can ignore this folder
-			if [ -f "$lockfile" ]; then
-				logger "Lockfile in $f exists, skipping"
-				continue
+			if [[ "$cmd" == *"{}"* ]]; then
+				cmd1="${cmd//\{\}/$f}"
+				process_job "${f}" "${cmd1}"
+			else 
+				process_job "${f}" "${cmd}"
 			fi
 
-			# If we find at least one subdir without a lock, there might
-			# be more work to do. Set repeat to true
-			repeat=true
-
-			# There is no lockfile, so see if we can acquire it ourselves.
-			# In the Bash version of worker, we will hold the lock while we
-			# execute the job. This seems more appropriate with the flock
-			# mechanism, where creation of the lockfile may not have been
-			# created with exclusiveness.
-
-			exec 100>"$lockfile"
-			flock --exclusive --nonblock 100
-			ret_code="$?"
-
-			if [ "$ret_code" -eq 0 ]; then
-				echo "Reserved by worker: $worker_id" > "$lockfile"
-				logger "Lockfile in $f acquired"
-
-				# Change to the directory of the job
-				cd "${f}"
-
-				# Run the job. Make sure to save stdout and stderr steams
-				$cmd 1>"${label}".out 2>"${label}".err
-
-				# Increment the number of jobs we have processed
-				((processed_jobs++))
-
-				# Change back to the home path
-				cd "$cwd"
-
-				# Release the lock
-				flock --unlock --nonblock 100
-			else
-				logger "Could not lock: $lockfile"
-			fi
-
-			now_time=$(date +"%s.%N")
-			elapsed_hours=$(echo "scale=4; ($now_time - $start_time) / 60^2" | bc -l)
-			logger "Processed $processed_jobs jobs and worked for" \
-				"$elapsed_hours total hours so far"
-
-			if [ $processed_jobs -ge "$max_jobs" ]; then
-				logger "Reached limit of $max_jobs jobs"
-				exit 0
-			fi
-
-			if (( $(echo "$elapsed_hours >= $max_hours" | bc -l) )); then
-				logger "Reached limit of $max_hours hours"
-				exit 0
-			fi
+			check_limits
 		done
 	done
 done
