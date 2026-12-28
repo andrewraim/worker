@@ -11,18 +11,10 @@
       pkgs = nixpkgs.legacyPackages.${system};
     in
     {
-      devShells.${system} = pkgs.mkShell {
-        packages = with pkgs; [ util-linux ];
-      };
-
-      packages.${system} = {
-        worker = pkgs.st.overrideAttrs (oldAttrs: {
-          pname = "worker";
-          version = "0.2.1";
-          src = ./src/worker;
-        });
-
-        default = self.packages.${system}.worker;
+      packages.${system}.default = pkgs.writeShellApplication {
+        name = "worker";
+        runtimeInputs = with pkgs; [ util-linux coreutils bc ];
+        text = builtins.readFile ./src/worker;
       };
 
       # An overlay so it can be consumed via `pkgs.worker`

@@ -11,28 +11,30 @@
 # handling-of-stale-file-locks-in-linux-and-robust-usage-of-flock>
 
 
-PROGNAME=$(basename $0)
-VERSION="$PROGNAME v0.2.1"
+PROGNAME=$(basename "$0")
+VERSION="0.2.2"
 
 # Function to log a message with a timestamp
 logger() {
 	ts=$(date +'%Y-%m-%d %H:%M:%S')
-	echo "$ts - $@"
+	echo "$ts -" $(printf "%s " "$@")
+	# printf "%s" "$ts" "$@" 
 }
 
 # Function to print the usage
 function usage() {
 cat <<EOF
-usage: $PROGNAME [-v] [-h] -p <pattern> [-p <pattern2> ...] -c <cmd>
-  [--maxjobs=<maxjobs>] [--maxhours=<maxhours>] [--label=<label>]
+Usage: $PROGNAME -c <cmd> [OPTIONS] pattern1 [pattern2 ...]
 
-  -v or --version   Print the version
-  -h or --help      Print usage
-  -p or --pattern   Include pattern in the list of patterns
-  -c or --cmd       Command to launch each job
-  --maxjobs         Max # of jobs to run (default: unlimited)
-  --maxhours        Max # of hours to run, can be floating point (default: unlimited)
-  --label           Prefix to use for lock files and log file names (default: worker)
+OPTIONS
+  --version, -v    Print the version
+  --help, -h       Print usage
+  --cmd, -c        Command to launch each job
+  --maxjobs=N      Max number of jobs to run (default: unlimited)
+  --maxhours=N     Max number of hours to run, can be floating point
+                   (default: unlimited)
+  --label=N        Prefix to use for lock files and log file names
+                   (default: worker)
 EOF
 }
 
@@ -45,8 +47,7 @@ label="worker"
 # Call getopt to validate the command line
 options=$(getopt -o vhp:c: --long version --long help \
 	--long pattern: --long cmd: --long maxjobs: --long maxhours: \
-	--long label: -- "$@")
-[ $? -eq 0 ] || { 
+	--long label: -- "$@") || {
     echo "Incorrect options provided"
     exit 1
 }
@@ -58,7 +59,7 @@ while true; do
 	-v)
 		;&
 	--version)
-		echo "$VERSION"
+		echo "$PROGNAME $VERSION"
 		exit 0
 		;;
 	-h)
@@ -67,30 +68,22 @@ while true; do
 		usage
 		exit 0
 		;;
-	-p)
-		;&
-	--pattern)
-		# Push new pattern to patterns array.
-		# Quotes are on $1 so that the pattern will not be expanded yet.
-		shift;
-		patterns+=("$1")
-		;;
 	-c)
 		;&
 	--cmd)
-		shift;
+		shift
 		cmd=$1
 		;;
 	--maxjobs)
-		shift;
+		shift
 		max_jobs=$1
 		;;
 	--maxhours)
-		shift;
+		shift
 		max_hours=$1
 		;;
 	--label)
-		shift;
+		shift
 		label=$1
 		;;
 	--)
@@ -101,14 +94,18 @@ while true; do
 	shift
 done
 
-L=${#patterns[@]}
+for arg in "$@"; do
+	patterns+=("$arg")
+done
 
-if [ $L -eq 0 ]; then
+L="${#patterns[@]}"
+
+if [ "$L" -eq 0 ]; then
 	echo "Must provide at least one pattern. Use -h for help"
 	exit 1
 fi
 
-if [ -z ${cmd+x} ]; then
+if [ -z "${cmd+x}" ]; then
 	echo "Must provide a command. Use -h for help"
 	exit 1
 fi
@@ -121,7 +118,7 @@ elapsed_hours=0
 # Create a hash that represents a (somewhat) unique ID for this run
 # Use hostname with time appended
 str2hash="$(hostname)$(date +'%s.%N')"
-worker_id=$(echo $str2hash | md5sum | cut -f1 -d' ')
+worker_id=$(echo "$str2hash" | md5sum | cut -f1 -d' ')
 logger "Worker ID: $worker_id"
 
 # Get the current working directory
@@ -129,43 +126,46 @@ cwd=$PWD
 logger "Working directory: $cwd"
 
 processed_jobs=0
-keep_looping=true
+repeat=true
 
 # ----- Finally, start the main loop -----
-while $keep_looping
-do
+while $repeat; do
 	# We will stop looping only if we make a full pass without finding any new
 	# work. This allows the user to add, remove, or rerun jobs without having to
 	# restart a running worker.
-	keep_looping=false
+	repeat=false
 	logger "Searching $L patterns for available work"
 
-	for (( i=0; i < ${L}; i++ ))
+	for (( i=0; i < "${L}"; i++ ))
 	do
-		pattern=${patterns[$i]}
-		logger "Searching Pattern[$i]: $pattern"
+		pattern="${patterns[$i]}"
 
-		for entry in $(ls -d $pattern)
-		do
+		prev_nullglob=$(shopt -p nullglob)
+		shopt -s nullglob
+		files=( $pattern )
+		eval "$prev_nullglob"
+
+		logger "Pattern[$i] = $pattern matched ${#files[@]} files"
+
+		for f in "${files[@]}"; do
 			# Ignore entries that are not directories
-			if [ ! -d $entry ]; then
-				logger "Entry $entry is not a folder, ignoring"
+			if [ ! -d "$f" ]; then
+				logger "$f is not a folder, ignoring"
 				continue
 			fi
-			subdir=$entry
 
 			# Workers coordinate through the existence of this lockfile
-			lockfile="${subdir}/${label}.lock"
+			lockfile="${f}/${label}.lock"
 
 			# Check if the lockfile exists. If so, we can ignore this folder
-			if [ -f $lockfile ]; then
-				logger "Lockfile in $subdir exists, skipping"
+			if [ -f "$lockfile" ]; then
+				logger "Lockfile in $f exists, skipping"
 				continue
 			fi
 
 			# If we find at least one subdir without a lock, there might
-			# be more work to do. Set keep_looping to true
-			keep_looping=true
+			# be more work to do. Set repeat to true
+			repeat=true
 
 			# There is no lockfile, so see if we can acquire it ourselves.
 			# In the Bash version of worker, we will hold the lock while we
@@ -173,25 +173,25 @@ do
 			# mechanism, where creation of the lockfile may not have been
 			# created with exclusiveness.
 
-			exec 100>$lockfile
+			exec 100>"$lockfile"
 			flock --exclusive --nonblock 100
-			ret_code=$?
+			ret_code="$?"
 
-			if [ $ret_code -eq 0 ]; then
-				echo "Reserved by worker: $worker_id" > $lockfile
-				logger "Lockfile in $subdir acquired"
+			if [ "$ret_code" -eq 0 ]; then
+				echo "Reserved by worker: $worker_id" > "$lockfile"
+				logger "Lockfile in $f acquired"
 
 				# Change to the directory of the job
-				cd ${subdir}
+				cd "${f}"
 
 				# Run the job. Make sure to save stdout and stderr steams
-				$cmd 1>${label}.out 2>${label}.err
+				$cmd 1>"${label}".out 2>"${label}".err
 
 				# Increment the number of jobs we have processed
 				((processed_jobs++))
 
 				# Change back to the home path
-				cd $cwd
+				cd "$cwd"
 
 				# Release the lock
 				flock --unlock --nonblock 100
@@ -202,9 +202,9 @@ do
 			now_time=$(date +"%s.%N")
 			elapsed_hours=$(echo "scale=4; ($now_time - $start_time) / 60^2" | bc -l)
 			logger "Processed $processed_jobs jobs and worked for" \
-			"$elapsed_hours total hours so far"
+				"$elapsed_hours total hours so far"
 
-			if [ $processed_jobs -ge $max_jobs ]; then
+			if [ $processed_jobs -ge "$max_jobs" ]; then
 				logger "Reached limit of $max_jobs jobs"
 				exit 0
 			fi
