@@ -13,7 +13,7 @@ python:
 	install -m 755 src/worker.py $(BINDIR)/
 
 uninstall:
-	rm -f $(BINDIR)/worker.sh
+	rm -f $(BINDIR)/worker
 	rm -f $(BINDIR)/worker.py
 
 
